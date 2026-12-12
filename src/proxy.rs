@@ -20,6 +20,7 @@ use crate::crypto::{
 use crate::fake_tls::ReplayCache;
 use crate::h2::{bridge_h2, H2Pool};
 use crate::stats::{human_bytes, Stats};
+use crate::util::lock;
 use crate::ws::{WsConn, WsHandshakeError};
 
 const WS_POOL_MAX_AGE: Duration = Duration::from_secs(120);
@@ -235,9 +236,6 @@ impl App {
         }
         let mut started = 0usize;
         for dc in self.config.dc_redirects.keys().copied() {
-            if self.config.dc_redirects.get(&dc).is_none() {
-                continue;
-            }
             for is_media in [false, true] {
                 let key = PoolKey {
                     dc,
@@ -277,7 +275,7 @@ impl App {
             match resolve_ws_ip(dc).await {
                 Some(ip) => {
                     let changed = {
-                        let mut map = self.auto_ips.lock().unwrap();
+                        let mut map = lock(&self.auto_ips);
                         let changed = map.get(&dc).map(|entry| entry.ip != ip).unwrap_or(true);
                         map.insert(
                             dc,
@@ -317,7 +315,7 @@ impl App {
         if !self.config.auto_dc || is_test_dc {
             return None;
         }
-        let map = self.auto_ips.lock().unwrap();
+        let map = lock(&self.auto_ips);
         map.get(&dc)
             .filter(|entry| entry.resolved.elapsed() < AUTO_DC_TTL)
             .map(|entry| entry.ip.clone())
@@ -335,7 +333,7 @@ impl App {
                 let client = app.h2.client().clone();
                 let domains = fetch_cfproxy_domains(&client).await;
                 if let Some(domains) = domains {
-                    let mut balancer = app.balancer.lock().unwrap();
+                    let mut balancer = lock(&app.balancer);
                     balancer.update_domains_list(domains);
                 }
                 interval.tick().await;
@@ -344,7 +342,7 @@ impl App {
     }
 
     fn close_pool(&self) {
-        let mut state = self.pool.lock().unwrap();
+        let mut state = lock(&self.pool);
         state.idle.clear();
         state.refilling.clear();
         state.failures.clear();
@@ -359,7 +357,7 @@ impl App {
         }
         let mut candidate = None;
         {
-            let mut state = self.pool.lock().unwrap();
+            let mut state = lock(&self.pool);
             let bucket = state.idle.entry(key).or_default();
             while let Some(idle) = bucket.pop_front() {
                 if idle.created.elapsed() < WS_POOL_MAX_AGE {
@@ -387,7 +385,7 @@ impl App {
         }
         let now = Instant::now();
         {
-            let mut state = self.pool.lock().unwrap();
+            let mut state = lock(&self.pool);
             let len = state.idle.get(&key).map(|bucket| bucket.len()).unwrap_or(0);
             if len >= target || state.refilling.contains(&key) {
                 return;
@@ -405,7 +403,7 @@ impl App {
             let mut connected = 0usize;
             for _ in 0..target {
                 {
-                    let state = app.pool.lock().unwrap();
+                    let state = lock(&app.pool);
                     let len = state.idle.get(&key).map(|bucket| bucket.len()).unwrap_or(0);
                     if len >= target {
                         break;
@@ -414,7 +412,7 @@ impl App {
                 match app.connect_direct(key).await {
                     Ok(conn) => {
                         connected += 1;
-                        let mut state = app.pool.lock().unwrap();
+                        let mut state = lock(&app.pool);
                         let len = state.idle.get(&key).map(|bucket| bucket.len()).unwrap_or(0);
                         if len >= target {
                             drop(conn);
@@ -435,7 +433,7 @@ impl App {
                 }
             }
 
-            let mut state = app.pool.lock().unwrap();
+            let mut state = lock(&app.pool);
             state.refilling.remove(&key);
             if connected > 0 {
                 state.failures.remove(&key);
@@ -445,9 +443,8 @@ impl App {
                     .get(&key)
                     .map(|(count, _)| count + 1)
                     .unwrap_or(1);
-                let delay = Duration::from_secs(
-                    (1u64.saturating_mul(1u64 << failures.min(12).saturating_sub(1))).min(3600),
-                );
+                let delay =
+                    Duration::from_secs((1u64 << failures.min(12).saturating_sub(1)).min(3600));
                 state
                     .failures
                     .insert(key, (failures, Instant::now() + delay));
@@ -649,7 +646,7 @@ impl App {
                 is_media,
                 crypto,
                 Some(splitter),
-                Some(proto_tag),
+                proto_tag,
             )
             .await;
         if !ok {
@@ -669,7 +666,7 @@ impl App {
         is_media: bool,
         crypto: Crypto,
         mut splitter: Option<MsgSplitter>,
-        proto_tag: Option<[u8; 4]>,
+        proto_tag: [u8; 4],
     ) -> bool {
         let mut crypto = Some(crypto);
         let fallback_dst = if is_test_dc {
@@ -680,8 +677,7 @@ impl App {
         let media_tag = if is_media { " media" } else { "" };
         let worker_domains = &self.config.cfproxy_worker_domains;
 
-        if !worker_domains.is_empty() && fallback_dst.is_some() {
-            let dst = fallback_dst.unwrap();
+        if let Some(dst) = fallback_dst.filter(|_| !worker_domains.is_empty()) {
             match connect_cf_worker(worker_domains, dst, dc).await {
                 Ok(mut conn) => {
                     info!("[{label}] DC{dc}{media_tag} -> CF worker");
@@ -692,7 +688,9 @@ impl App {
                             reader,
                             writer,
                             conn,
-                            crypto.take().unwrap(),
+                            crypto
+                                .take()
+                                .expect("crypto is consumed at most once per transport"),
                             None,
                             label,
                             dc,
@@ -709,26 +707,28 @@ impl App {
         }
 
         if self.config.fallback_cfproxy && !is_test_dc {
-            if is_media && self.config.h2_enabled() && proto_tag.is_some() {
+            if is_media && self.config.h2_enabled() {
                 let domains = {
-                    let balancer = self.balancer.lock().unwrap();
+                    let balancer = lock(&self.balancer);
                     balancer.get_domains_for_dc(dc)
                 };
                 if let Some((channel, base)) = self.h2.open(domains, dc, label).await {
                     {
-                        let mut balancer = self.balancer.lock().unwrap();
+                        let mut balancer = lock(&self.balancer);
                         balancer.update_domain_for_dc(dc, &base);
                     }
                     self.stats.inc(&self.stats.connections_h2);
                     self.stats.inc(&self.stats.connections_cfproxy);
-                    let h2_crypto = crypto.take().unwrap();
+                    let h2_crypto = crypto
+                        .take()
+                        .expect("crypto is consumed at most once per transport");
                     let _ = bridge_h2(
                         reader,
                         writer,
                         channel,
                         h2_crypto.client_to_tg.dec,
                         h2_crypto.tg_to_client.enc,
-                        proto_tag.unwrap(),
+                        proto_tag,
                         self.stats.clone(),
                     )
                     .await;
@@ -737,7 +737,7 @@ impl App {
             }
 
             let domains = {
-                let balancer = self.balancer.lock().unwrap();
+                let balancer = lock(&self.balancer);
                 balancer.get_domains_for_dc(dc)
             };
             let candidates: Vec<(String, String)> = domains
@@ -747,33 +747,32 @@ impl App {
                     (base, host)
                 })
                 .collect();
-            match self.connect_cf_domains(candidates, label).await {
-                Some((mut conn, base)) => {
-                    info!("[{label}] DC{dc}{media_tag} -> CF proxy");
-                    {
-                        let mut balancer = self.balancer.lock().unwrap();
-                        if balancer.update_domain_for_dc(dc, &base) {
-                            info!("[{label}] switched active CF domain to {base}");
-                        }
-                    }
-                    self.stats.inc(&self.stats.connections_cfproxy);
-                    if conn.send_init(relay_init).await.is_ok() {
-                        bridge_ws(
-                            &self.stats,
-                            reader,
-                            writer,
-                            conn,
-                            crypto.take().unwrap(),
-                            splitter.take(),
-                            label,
-                            dc,
-                            is_media,
-                        )
-                        .await;
-                        return true;
+            if let Some((mut conn, base)) = self.connect_cf_domains(candidates, label).await {
+                info!("[{label}] DC{dc}{media_tag} -> CF proxy");
+                {
+                    let mut balancer = lock(&self.balancer);
+                    if balancer.update_domain_for_dc(dc, &base) {
+                        info!("[{label}] switched active CF domain to {base}");
                     }
                 }
-                None => {}
+                self.stats.inc(&self.stats.connections_cfproxy);
+                if conn.send_init(relay_init).await.is_ok() {
+                    bridge_ws(
+                        &self.stats,
+                        reader,
+                        writer,
+                        conn,
+                        crypto
+                            .take()
+                            .expect("crypto is consumed at most once per transport"),
+                        splitter.take(),
+                        label,
+                        dc,
+                        is_media,
+                    )
+                    .await;
+                    return true;
+                }
             }
         }
 
@@ -787,7 +786,9 @@ impl App {
                         reader,
                         writer,
                         upstream,
-                        crypto.take().unwrap(),
+                        crypto
+                            .take()
+                            .expect("crypto is consumed at most once per transport"),
                         splitter.take(),
                         label,
                     )
@@ -883,27 +884,27 @@ impl App {
                 break;
             }
             let prefer_tls = {
-                let state = self.cf.lock().unwrap();
+                let state = lock(&self.cf);
                 state.tls_ok >= state.plain_ok
             };
-            let modes = if secure {
-                vec![prefer_tls, !prefer_tls]
+            let modes: [Option<bool>; 2] = if secure {
+                [Some(prefer_tls), Some(!prefer_tls)]
             } else {
-                vec![false]
+                [Some(false), None]
             };
 
-            for use_tls in modes {
+            for use_tls in modes.into_iter().flatten() {
                 if attempts >= CF_MAX_ATTEMPTS || started.elapsed() >= CF_TOTAL_BUDGET {
                     break;
                 }
 
+                let cooldown_key = (host.clone(), use_tls);
                 {
-                    let mut state = self.cf.lock().unwrap();
+                    let state = lock(&self.cf);
                     let now = Instant::now();
-                    state.cooldown.retain(|_, until| *until > now);
                     if state
                         .cooldown
-                        .get(&(host.clone(), use_tls))
+                        .get(&cooldown_key)
                         .is_some_and(|until| now < *until)
                     {
                         continue;
@@ -924,8 +925,8 @@ impl App {
                 {
                     Ok(Ok(conn)) => {
                         {
-                            let mut state = self.cf.lock().unwrap();
-                            state.cooldown.remove(&(host.clone(), use_tls));
+                            let mut state = lock(&self.cf);
+                            state.cooldown.remove(&cooldown_key);
                             if use_tls {
                                 state.tls_ok += 1;
                             } else {
@@ -946,20 +947,16 @@ impl App {
                             );
                         }
                         last_error = Some(exc);
-                        self.cf
-                            .lock()
-                            .unwrap()
+                        lock(&self.cf)
                             .cooldown
-                            .insert((host.clone(), use_tls), Instant::now() + CF_COOLDOWN);
+                            .insert(cooldown_key, Instant::now() + CF_COOLDOWN);
                     }
                     Err(_) => {
                         warn!("[{label}] CF WebSocket timed out (host={host} tls={use_tls})");
                         last_error = Some(anyhow!("CF WebSocket timeout"));
-                        self.cf
-                            .lock()
-                            .unwrap()
+                        lock(&self.cf)
                             .cooldown
-                            .insert((host.clone(), use_tls), Instant::now() + CF_COOLDOWN);
+                            .insert(cooldown_key, Instant::now() + CF_COOLDOWN);
                     }
                 }
             }
