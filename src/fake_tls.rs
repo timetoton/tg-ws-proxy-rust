@@ -43,10 +43,12 @@ pub struct ClientHelloInfo {
     pub key_shares: HashMap<u16, usize>,
 }
 
+type ReplayEntries = (HashMap<[u8; 32], Instant>, VecDeque<([u8; 32], Instant)>);
+
 pub struct ReplayCache {
     window: Duration,
     size: usize,
-    entries: Mutex<(HashMap<[u8; 32], Instant>, VecDeque<([u8; 32], Instant)>)>,
+    entries: Mutex<ReplayEntries>,
 }
 
 impl ReplayCache {
@@ -60,7 +62,7 @@ impl ReplayCache {
 
     pub fn first_seen(&self, client_random: [u8; 32]) -> bool {
         let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap();
+        let mut guard = crate::util::lock(&self.entries);
         let (map, order) = &mut *guard;
         while let Some((key, expiry)) = order.front().copied() {
             if expiry <= now {
@@ -96,11 +98,11 @@ pub fn verify_client_hello(data: &[u8], secret: &[u8]) -> Option<([u8; 32], [u8;
     client_random
         .copy_from_slice(&data[CLIENT_RANDOM_OFFSET..CLIENT_RANDOM_OFFSET + CLIENT_RANDOM_LEN]);
 
-    let mut zeroed = data.to_vec();
-    zeroed[CLIENT_RANDOM_OFFSET..CLIENT_RANDOM_OFFSET + CLIENT_RANDOM_LEN].fill(0);
-
+    let random_end = CLIENT_RANDOM_OFFSET + CLIENT_RANDOM_LEN;
     let mut mac = HmacSha256::new_from_slice(secret).ok()?;
-    mac.update(&zeroed);
+    mac.update(&data[..CLIENT_RANDOM_OFFSET]);
+    mac.update(&[0u8; CLIENT_RANDOM_LEN]);
+    mac.update(&data[random_end..]);
     let expected = mac.finalize().into_bytes();
 
     let mut diff = 0u8;
@@ -276,7 +278,8 @@ pub fn build_server_hello(
     response.extend_from_slice(&ccs);
     response.extend_from_slice(&app_record);
 
-    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+    let mut mac =
+        HmacSha256::new_from_slice(secret).expect("HMAC-SHA256 accepts keys of any length");
     mac.update(client_random);
     mac.update(&response);
     let server_random = mac.finalize().into_bytes();
@@ -289,6 +292,49 @@ pub fn server_hello_delay() -> Duration {
     Duration::from_millis(
         rand::thread_rng().gen_range(SERVER_HELLO_DELAY_MS.0..=SERVER_HELLO_DELAY_MS.1),
     )
+}
+
+pub fn wrap_tls_records(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + (data.len() / TLS_APPDATA_MAX + 1) * 5);
+    for chunk in data.chunks(TLS_APPDATA_MAX) {
+        out.push(TLS_RECORD_APPDATA);
+        out.extend_from_slice(&[0x03, 0x03]);
+        out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+pub async fn read_fake_tls_exact<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    want: usize,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::with_capacity(want);
+    while out.len() < want {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await?;
+        let record_type = header[0];
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if record_type == TLS_RECORD_CCS {
+            if len > 0 {
+                let mut discard = vec![0u8; len];
+                stream.read_exact(&mut discard).await?;
+            }
+            continue;
+        }
+        if record_type != TLS_RECORD_APPDATA {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected TLS record type",
+            ));
+        }
+        // Read straight into the output buffer to avoid a temporary per record.
+        let start = out.len();
+        out.resize(start + len, 0);
+        stream.read_exact(&mut out[start..]).await?;
+    }
+    let extra = out.split_off(want);
+    Ok((out, extra))
 }
 
 #[cfg(test)]
@@ -367,46 +413,4 @@ mod tests {
         assert!(!cache.first_seen([1u8; 32]));
         assert!(cache.first_seen([2u8; 32]));
     }
-}
-
-pub fn wrap_tls_records(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + (data.len() / TLS_APPDATA_MAX + 1) * 5);
-    for chunk in data.chunks(TLS_APPDATA_MAX) {
-        out.push(TLS_RECORD_APPDATA);
-        out.extend_from_slice(&[0x03, 0x03]);
-        out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-        out.extend_from_slice(chunk);
-    }
-    out
-}
-
-pub async fn read_fake_tls_exact<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    want: usize,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let mut out = Vec::with_capacity(want);
-    while out.len() < want {
-        let mut header = [0u8; 5];
-        stream.read_exact(&mut header).await?;
-        let record_type = header[0];
-        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if record_type == TLS_RECORD_CCS {
-            if len > 0 {
-                let mut discard = vec![0u8; len];
-                stream.read_exact(&mut discard).await?;
-            }
-            continue;
-        }
-        if record_type != TLS_RECORD_APPDATA {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected TLS record type",
-            ));
-        }
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).await?;
-        out.extend_from_slice(&body);
-    }
-    let extra = out.split_off(want);
-    Ok((out, extra))
 }
