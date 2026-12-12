@@ -72,7 +72,7 @@ impl H2Pool {
         for base in domains {
             let host = format!("kws{dc}.{base}");
             {
-                let failed = self.failed_until.lock().unwrap();
+                let failed = crate::util::lock(&self.failed_until);
                 if failed
                     .get(&host)
                     .is_some_and(|until| Instant::now() < *until)
@@ -102,18 +102,14 @@ impl H2Pool {
                             status.as_u16(),
                             version
                         );
-                        self.failed_until
-                            .lock()
-                            .unwrap()
+                        crate::util::lock(&self.failed_until)
                             .insert(host, Instant::now() + DOMAIN_COOLDOWN);
                         continue;
                     }
                 }
                 Err(exc) => {
                     log::warn!("[{label}] H2 preflight failed host={host}: {exc}");
-                    self.failed_until
-                        .lock()
-                        .unwrap()
+                    crate::util::lock(&self.failed_until)
                         .insert(host, Instant::now() + DOMAIN_COOLDOWN);
                     continue;
                 }
@@ -183,7 +179,11 @@ impl H2Channel {
                     .get(header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                 {
-                    if content_type.to_ascii_lowercase().contains("text/html") {
+                    if content_type
+                        .as_bytes()
+                        .windows(9)
+                        .any(|window| window.eq_ignore_ascii_case(b"text/html"))
+                    {
                         return Reply::Fatal(
                             "CF /api returned HTML instead of MTProto".to_string(),
                         );
@@ -318,11 +318,10 @@ pub async fn bridge_h2(
                 .map_err(|_| anyhow!("H2 bridge stopped"))?;
             let channel = channel.clone();
             let reply_tx = reply_tx.clone();
-            let body_len = body.len();
             tasks.spawn(async move {
                 let _permit = permit;
                 let reply = channel.send(body).await;
-                let _ = (body_len, reply_tx.send(reply).await);
+                let _ = reply_tx.send(reply).await;
             });
             while tasks.try_join_next().is_some() {}
         }
