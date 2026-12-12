@@ -159,23 +159,25 @@ pub fn is_valid_domain(domain: &str) -> bool {
     if domain.starts_with('.') || domain.ends_with('.') {
         return false;
     }
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for label in &labels {
+    let mut labels = 0usize;
+    let mut tld = "";
+    for label in domain.split('.') {
+        labels += 1;
+        tld = label;
         if label.is_empty() || label.len() > 63 {
             return false;
         }
         if label.starts_with('-') || label.ends_with('-') {
             return false;
         }
-        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        if !label
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
             return false;
         }
     }
-    let tld = labels.last().unwrap();
-    tld.len() >= 2 && tld.chars().any(|c| c.is_ascii_alphabetic())
+    labels >= 2 && tld.len() >= 2 && tld.bytes().any(|c| c.is_ascii_alphabetic())
 }
 
 pub fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
@@ -280,13 +282,9 @@ impl Balancer {
             return;
         }
         for dc in [1, 2, 3, 4, 5, 203] {
-            self.dc_to_domain.insert(
-                dc,
-                self.domains
-                    .choose(&mut rand::thread_rng())
-                    .unwrap()
-                    .clone(),
-            );
+            if let Some(domain) = self.domains.choose(&mut rand::thread_rng()) {
+                self.dc_to_domain.insert(dc, domain.clone());
+            }
         }
     }
 
@@ -385,14 +383,6 @@ pub struct Args {
 
     #[arg(
         long,
-        default_value_t = 256,
-        value_name = "KB",
-        help = "Socket send/recv buffer size in KB (default 256)"
-    )]
-    pub buf_kb: usize,
-
-    #[arg(
-        long,
         default_value_t = 4,
         value_name = "N",
         help = "WS connection pool size per DC (default 4, 0 disables direct WS)"
@@ -460,8 +450,6 @@ pub struct Config {
     pub config_path: PathBuf,
     pub auto_dc: bool,
     pub dc_redirects: HashMap<i32, String>,
-    #[allow(dead_code)]
-    pub buffer_size: usize,
     pub pool_size: usize,
     pub fallback_cfproxy: bool,
     pub cfproxy_user_domains: Vec<String>,
@@ -522,7 +510,6 @@ impl Config {
             config_path,
             auto_dc: !args.no_auto_dc && !args.dc_ip.iter().any(String::is_empty),
             dc_redirects,
-            buffer_size: args.buf_kb.max(4) * 1024,
             pool_size: args.pool_size,
             fallback_cfproxy: !args.no_cfproxy,
             cfproxy_user_domains: coerce_domain_list(&args.cfproxy_domain),
