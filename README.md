@@ -103,7 +103,9 @@ CF-домены из публичного списка иногда не при�
 ## Проверка
 
 ```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-# 21 тест, 1 сетевой тест игнорируется по умолчанию:
+# 24 теста, 1 сетевой тест игнорируется по умолчанию:
 cargo test public_echo_roundtrip -- --ignored
 ```
