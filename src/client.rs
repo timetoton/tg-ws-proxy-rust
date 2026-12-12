@@ -1,7 +1,9 @@
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 use crate::config::HANDSHAKE_LEN;
@@ -28,23 +30,72 @@ pub enum Initial {
     EarlyEof,
 }
 
-async fn read_proxy_header(stream: &mut BoxedStream) -> io::Result<Option<String>> {
+/// Reads a PROXY v1 line in blocks, returning the header and any payload bytes
+/// that were read together with it.
+async fn read_proxy_header(stream: &mut BoxedStream) -> io::Result<Option<(String, Vec<u8>)>> {
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 256];
     loop {
-        let n = stream.read(&mut byte).await?;
+        let n = stream.read(&mut chunk).await?;
         if n == 0 {
             return Ok(None);
         }
-        line.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
+        if let Some(end) = chunk[..n].iter().position(|&byte| byte == b'\n') {
+            line.extend_from_slice(&chunk[..=end]);
+            return Ok(Some((
+                String::from_utf8_lossy(&line).trim().to_string(),
+                chunk[end + 1..n].to_vec(),
+            )));
         }
+        line.extend_from_slice(&chunk[..n]);
         if line.len() > MAX_PROXY_HEADER {
             return Ok(None);
         }
     }
-    Ok(Some(String::from_utf8_lossy(&line).trim().to_string()))
+}
+
+/// Replays bytes that were read past the PROXY header before handing control
+/// back to the underlying socket.
+struct Prefixed<'a> {
+    inner: &'a mut BoxedStream,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl AsyncRead for Prefixed<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.pending.len() {
+            let available = &this.pending[this.pos..];
+            let take = available.len().min(buf.remaining());
+            buf.put_slice(&available[..take]);
+            this.pos += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut *this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Prefixed<'_> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 pub async fn read_initial(
@@ -54,16 +105,26 @@ pub async fn read_initial(
     proxy_protocol: bool,
     replay: &ReplayCache,
 ) -> io::Result<Initial> {
+    let mut pending = Vec::new();
     if proxy_protocol {
         match timeout(INIT_TIMEOUT, read_proxy_header(stream)).await {
-            Ok(Ok(Some(line))) => {
+            Ok(Ok(Some((line, leftover)))) => {
                 if !line.starts_with("PROXY ") {
                     log::debug!("expected PROXY header, got: {line:?}");
                 }
+                pending = leftover;
             }
             _ => return Ok(Initial::EarlyEof),
         }
     }
+
+    // Everything below reads through `Prefixed`, which first replays payload
+    // bytes that were read together with the PROXY header.
+    let stream = &mut Prefixed {
+        inner: stream,
+        pending,
+        pos: 0,
+    };
 
     let mut first = [0u8; 1];
     let read = timeout(INIT_TIMEOUT, stream.read_exact(&mut first)).await;
@@ -278,5 +339,35 @@ impl ClientWriter {
 
     pub async fn shutdown(&mut self) {
         let _ = self.inner.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn proxy_header_does_not_swallow_payload() {
+        let (mut peer, stream) = duplex(1024);
+        let mut stream: BoxedStream = Box::new(stream);
+        tokio::spawn(async move {
+            peer.write_all(b"PROXY TCP4 1.2.3.4 5.6.7.8 1234 443\r\nhello")
+                .await
+                .unwrap();
+        });
+
+        let (line, leftover) = read_proxy_header(&mut stream).await.unwrap().unwrap();
+        assert_eq!(line, "PROXY TCP4 1.2.3.4 5.6.7.8 1234 443");
+        assert_eq!(leftover, b"hello");
+
+        let mut reader = Prefixed {
+            inner: &mut stream,
+            pending: leftover,
+            pos: 0,
+        };
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
     }
 }
