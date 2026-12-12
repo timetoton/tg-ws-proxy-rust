@@ -21,6 +21,7 @@ const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LEN: usize = 16 * 1024;
 
 pub const OP_CONT: u8 = 0x0;
+pub const OP_TEXT: u8 = 0x1;
 pub const OP_BINARY: u8 = 0x2;
 pub const OP_CLOSE: u8 = 0x8;
 pub const OP_PING: u8 = 0x9;
@@ -223,7 +224,7 @@ impl WsReader {
                     continue;
                 }
                 OP_PONG => continue,
-                OP_CONT | 0x1 | OP_BINARY => {
+                OP_CONT | OP_TEXT | OP_BINARY => {
                     if fin && self.frag.is_empty() {
                         return Ok(Some(payload));
                     }
@@ -255,36 +256,42 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     opcode: u8,
     data: &[u8],
 ) -> io::Result<()> {
+    const MASK_CHUNK: usize = 8 * 1024;
+
     let length = data.len();
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | opcode);
     let mask: [u8; 4] = rand::thread_rng().gen();
+
+    // Fixed-size header: 2..10 bytes of length plus the 4-byte mask.
+    let mut header = [0u8; 14];
+    header[0] = 0x80 | opcode;
+    let mut header_len = 2;
     if length < 126 {
-        header.push(0x80 | length as u8);
+        header[1] = 0x80 | length as u8;
     } else if length < 65536 {
-        header.push(0x80 | 126);
-        header.extend_from_slice(&(length as u16).to_be_bytes());
+        header[1] = 0x80 | 126;
+        header[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+        header_len = 4;
     } else {
-        header.push(0x80 | 127);
-        header.extend_from_slice(&(length as u64).to_be_bytes());
+        header[1] = 0x80 | 127;
+        header[2..10].copy_from_slice(&(length as u64).to_be_bytes());
+        header_len = 10;
     }
-    header.extend_from_slice(&mask);
-    writer.write_all(&header).await?;
+    header[header_len..header_len + 4].copy_from_slice(&mask);
+    header_len += 4;
+    writer.write_all(&header[..header_len]).await?;
 
     if data.is_empty() {
         return Ok(());
     }
-    // Mask without copying the whole payload when possible.
-    let mut chunk = Vec::with_capacity(data.len().min(64 * 1024));
-    for (index, byte) in data.iter().enumerate() {
-        chunk.push(*byte ^ mask[index & 3]);
-        if chunk.len() == 64 * 1024 {
-            writer.write_all(&chunk).await?;
-            chunk.clear();
+    // Mask in bounded stack chunks: no per-frame heap allocation and no
+    // temporary copy of the whole payload.
+    let mut masked = [0u8; MASK_CHUNK];
+    for (index, chunk) in data.chunks(MASK_CHUNK).enumerate() {
+        let base = index * MASK_CHUNK;
+        for (offset, byte) in chunk.iter().enumerate() {
+            masked[offset] = byte ^ mask[(base + offset) & 3];
         }
-    }
-    if !chunk.is_empty() {
-        writer.write_all(&chunk).await?;
+        writer.write_all(&masked[..chunk.len()]).await?;
     }
     Ok(())
 }
