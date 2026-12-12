@@ -5,6 +5,7 @@ mod fake_tls;
 mod h2;
 mod proxy;
 mod stats;
+mod util;
 mod ws;
 
 use std::fs::{File, OpenOptions};
@@ -66,6 +67,7 @@ async fn wait_for_shutdown() {
 struct RotatingFile {
     path: PathBuf,
     file: File,
+    size: u64,
     max_bytes: u64,
     backups: usize,
 }
@@ -73,9 +75,11 @@ struct RotatingFile {
 impl RotatingFile {
     fn open(path: &Path, max_bytes: u64, backups: usize) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            size,
             max_bytes,
             backups,
         })
@@ -89,12 +93,16 @@ impl RotatingFile {
             let _ = std::fs::rename(from, to);
         }
         let _ = std::fs::rename(&self.path, rotated_path(&self.path, 1));
-        if let Ok(file) = OpenOptions::new()
+        match OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
         {
-            self.file = file;
+            Ok(file) => {
+                self.file = file;
+                self.size = 0;
+            }
+            Err(_) => self.size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0),
         }
     }
 }
@@ -107,11 +115,12 @@ fn rotated_path(path: &Path, index: usize) -> PathBuf {
 
 impl Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
-        if size > 0 && size.saturating_add(buf.len() as u64) > self.max_bytes {
+        if self.size > 0 && self.size.saturating_add(buf.len() as u64) > self.max_bytes {
             self.rotate();
         }
-        self.file.write(buf)
+        let written = self.file.write(buf)?;
+        self.size = self.size.saturating_add(written as u64);
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -127,12 +136,12 @@ struct DualWriter {
 impl Write for DualWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let _ = io::stderr().write_all(buf);
-        self.file.lock().unwrap().write(buf)
+        crate::util::lock(&self.file).write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let _ = io::stderr().flush();
-        self.file.lock().unwrap().flush()
+        crate::util::lock(&self.file).flush()
     }
 }
 
