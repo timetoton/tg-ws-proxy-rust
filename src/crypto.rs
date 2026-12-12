@@ -16,13 +16,19 @@ pub fn new_aes_ctr(key: &[u8], iv: &[u8]) -> AesCtr {
     Ctr128BE::<Aes256>::new(&k.into(), &i.into())
 }
 
+#[cfg(test)]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    let result = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
+    hasher.finalize().into()
+}
+
+/// SHA-256 of two concatenated slices without building a temporary buffer.
+pub fn sha256_pair(first: &[u8], second: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(first);
+    hasher.update(second);
+    hasher.finalize().into()
 }
 
 #[derive(Debug, Clone)]
@@ -38,10 +44,7 @@ pub fn try_handshake(handshake: &[u8; HANDSHAKE_LEN], secret: &[u8]) -> Option<H
         .try_into()
         .ok()?;
 
-    let mut key_input = Vec::with_capacity(PREKEY_LEN + secret.len());
-    key_input.extend_from_slice(&client_prekey_iv[..PREKEY_LEN]);
-    key_input.extend_from_slice(secret);
-    let key = sha256(&key_input);
+    let key = sha256_pair(&client_prekey_iv[..PREKEY_LEN], secret);
 
     let mut decryptor = new_aes_ctr(&key, &client_prekey_iv[PREKEY_LEN..]);
     let mut decrypted = *handshake;
@@ -117,19 +120,13 @@ pub fn build_crypto(
 ) -> Crypto {
     let prekey = &client_prekey_iv[..PREKEY_LEN];
     let iv = &client_prekey_iv[PREKEY_LEN..];
-    let mut input = Vec::with_capacity(64);
-    input.extend_from_slice(prekey);
-    input.extend_from_slice(secret);
-    let clt_dec_key = sha256(&input);
+    let clt_dec_key = sha256_pair(prekey, secret);
     let mut clt_dec = new_aes_ctr(&clt_dec_key, iv);
     clt_dec.apply_keystream(&mut [0u8; 64]);
 
     let mut reversed = *client_prekey_iv;
     reversed.reverse();
-    let mut input = Vec::with_capacity(64);
-    input.extend_from_slice(&reversed[..PREKEY_LEN]);
-    input.extend_from_slice(secret);
-    let clt_enc_key = sha256(&input);
+    let clt_enc_key = sha256_pair(&reversed[..PREKEY_LEN], secret);
     let clt_enc = new_aes_ctr(&clt_enc_key, &reversed[PREKEY_LEN..]);
 
     let relay_enc_key: [u8; 32] = relay_init[SKIP_LEN..SKIP_LEN + PREKEY_LEN]
@@ -197,26 +194,32 @@ impl MsgSplitter {
         self.cipher_buf.extend_from_slice(chunk);
         self.plain_buf.extend_from_slice(plain);
 
+        let buf_len = self.cipher_buf.len();
+
+        // The common case is exactly one complete packet per read. Hand the
+        // buffer over instead of cloning it, and keep both buffers empty.
+        if self.next_packet_len(0, buf_len) == Some(buf_len) {
+            let packet = std::mem::take(&mut self.cipher_buf);
+            self.plain_buf.clear();
+            return vec![packet];
+        }
+
         let mut parts = Vec::new();
         let mut offset = 0usize;
-        let buf_len = self.cipher_buf.len();
         while offset < buf_len {
-            let packet_len = self.next_packet_len(offset, buf_len - offset);
-            let Some(packet_len) = packet_len else {
-                break;
-            };
-            if packet_len <= 0 {
-                parts.push(self.cipher_buf[offset..].to_vec());
-                offset = buf_len;
-                self.disabled = true;
-                break;
+            match self.next_packet_len(offset, buf_len - offset) {
+                None => break,
+                Some(0) => {
+                    parts.push(self.cipher_buf[offset..].to_vec());
+                    offset = buf_len;
+                    self.disabled = true;
+                    break;
+                }
+                Some(packet_len) => {
+                    parts.push(self.cipher_buf[offset..offset + packet_len].to_vec());
+                    offset += packet_len;
+                }
             }
-            if offset == 0 && packet_len == buf_len {
-                parts.push(self.cipher_buf.clone());
-            } else {
-                parts.push(self.cipher_buf[offset..offset + packet_len].to_vec());
-            }
-            offset += packet_len;
         }
 
         if offset > 0 {
@@ -296,7 +299,7 @@ impl MsgSplitter {
 }
 
 pub fn encode_reply(body: &[u8], tag: [u8; 4]) -> Vec<u8> {
-    if body.is_empty() || body.len() % 4 != 0 {
+    if body.is_empty() || !body.len().is_multiple_of(4) {
         return Vec::new();
     }
     if tag == PROTO_TAG_ABRIDGED {
@@ -395,6 +398,35 @@ mod tests {
                 -4
             );
         }
+    }
+
+    #[test]
+    fn sha256_pair_matches_concatenation() {
+        let first = b"0123456789abcdef";
+        let second = b"prekey";
+        let mut joined = Vec::new();
+        joined.extend_from_slice(first);
+        joined.extend_from_slice(second);
+        assert_eq!(sha256_pair(first, second), sha256(&joined));
+    }
+
+    #[test]
+    fn splitter_handles_multiple_packets_in_one_chunk() {
+        let mut splitter = MsgSplitter::new(PROTO_ABRIDGED_INT);
+        let mut chunk = vec![1u8];
+        chunk.extend_from_slice(&[7u8; 4]);
+        chunk.push(2);
+        chunk.extend_from_slice(&[9u8; 8]);
+
+        let parts = splitter.split(&chunk, &chunk);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], chunk[..5].to_vec());
+        assert_eq!(parts[1], chunk[5..].to_vec());
+        assert!(splitter.flush().is_empty());
+
+        // The buffers must be empty, so the next chunk is still parsed correctly.
+        let next = [1u8, 1, 2, 3, 4];
+        assert_eq!(splitter.split(&next, &next), vec![next.to_vec()]);
     }
 
     #[test]
